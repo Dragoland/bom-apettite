@@ -1,0 +1,1 @@
+"""Servidor web embebido (FastAPI + uvicorn) para la carta digital."""
