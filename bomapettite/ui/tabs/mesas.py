@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea,
@@ -22,9 +22,8 @@ from bomapettite.ui.dialogs.qr_viewer import QrViewerDialog
 
 log = logging.getLogger(__name__)
 
-# Tamaños fijos: la tarjeta NUNCA se encoge por debajo de estos valores
-_QR_BOX = 160          # recuadro del QR
-_CARD_MIN_HEIGHT = 200 # alto mínimo de la tarjeta
+_QR_BOX = 160
+_CARD_MIN_HEIGHT = 200
 
 
 class MesasTab(QWidget):
@@ -44,7 +43,6 @@ class MesasTab(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
-        # ---------- Barra superior (fuera del scroll, siempre visible) ----------
         top = QHBoxLayout()
         titulo = QLabel("Mesas y códigos QR")
         titulo.setObjectName("section-title")
@@ -64,7 +62,6 @@ class MesasTab(QWidget):
         top.addWidget(btn_nueva)
         layout.addLayout(top)
 
-        # ---------- Lista scrollable ----------
         self._area = QScrollArea()
         self._area.setWidgetResizable(True)
         self._area.setFrameShape(QFrame.Shape.NoFrame)
@@ -88,7 +85,6 @@ class MesasTab(QWidget):
             return s.query(Mesa).order_by(Mesa.numero).all()
 
     def refrescar(self) -> None:
-        # Vaciar la lista
         while self._col.count():
             item = self._col.takeAt(0)
             if item.widget() is not None:
@@ -125,9 +121,6 @@ class MesasTab(QWidget):
     def _tarjeta(self, m: Mesa) -> QFrame:
         card = QFrame()
         card.setObjectName("card")
-        # FIX: alto mínimo explícito. Sin esto, en ventanas pequeñas el
-        # QVBoxLayout puede comprimir las tarjetas, haciendo que el QR se vea
-        # cada vez más chico cuando hay muchas mesas.
         card.setMinimumHeight(_CARD_MIN_HEIGHT)
         card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
@@ -135,7 +128,6 @@ class MesasTab(QWidget):
         row.setContentsMargins(16, 14, 16, 14)
         row.setSpacing(16)
 
-        # ---------- Preview del QR (tamaño FIJO) ----------
         qr_box = QLabel()
         qr_box.setFixedSize(_QR_BOX, _QR_BOX)
         qr_box.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -159,7 +151,6 @@ class MesasTab(QWidget):
             )
         row.addWidget(qr_box, 0, Qt.AlignmentFlag.AlignTop)
 
-        # ---------- Info + acciones ----------
         col = QVBoxLayout()
         col.setSpacing(8)
 
@@ -225,47 +216,129 @@ class MesasTab(QWidget):
                 "El número 0 está reservado para 'Para llevar'.",
             )
             return
-        with get_db_session() as s:
-            if s.query(Mesa).filter(Mesa.numero == datos["numero"]).first():
-                QMessageBox.warning(
-                    self, "Mesas", f"Ya existe la mesa {datos['numero']}.",
-                )
-                return
-            s.add(Mesa(**datos))
+
+        try:
+            with get_db_session() as s:
+                if s.query(Mesa).filter(Mesa.numero == datos["numero"]).first():
+                    QMessageBox.warning(
+                        self, "Mesas", f"Ya existe la mesa {datos['numero']}.",
+                    )
+                    return
+                s.add(Mesa(**datos))
+        except Exception as exc:
+            log.exception("No se pudo crear la mesa")
+            QMessageBox.critical(
+                self, "Error al crear la mesa",
+                f"No se pudo crear la mesa:\n\n{exc}",
+            )
+            return
+
         self.mensaje.emit(f"Mesa {datos['numero']} creada")
         self.refrescar()
 
     def editar(self, mesa: Mesa) -> None:
         numero_previo = mesa.numero
         nombre_previo = mesa.nombre
+        mesa_id = mesa.id
+
         dlg = MesaDialog(mesa, self)
         if not dlg.exec():
             return
         datos = dlg.datos()
 
-        cambio_qr = datos["numero"] != numero_previo or datos["nombre"] != nombre_previo
+        # FIX 1: bloquear edición estructural de la mesa virtual "Para llevar".
+        # Si se le cambia el número, deja de ser virtual y rompe el flujo
+        # de "?rapido=1" que busca `Mesa.numero == 0`.
+        if numero_previo == 0 and datos["numero"] != 0:
+            QMessageBox.warning(
+                self, "Mesas",
+                "La mesa 'Para llevar' no puede cambiar de número. "
+                "Puedes cambiar el nombre y el estado.",
+            )
+            return
 
-        with get_db_session() as s:
-            m = s.get(Mesa, mesa.id)
-            if not m:
+        # FIX 2: validar duplicado ANTES de tocar la DB.
+        # Sin esto, un UPDATE con `numero` repetido lanza IntegrityError
+        # no capturado (bug reportado) y la UI queda sin feedback.
+        if datos["numero"] != numero_previo:
+            try:
+                with get_db_session() as s:
+                    existente = (
+                        s.query(Mesa)
+                        .filter(
+                            Mesa.numero == datos["numero"],
+                            Mesa.id != mesa_id,
+                        )
+                        .first()
+                    )
+                    if existente is not None:
+                        nombre_ex = existente.nombre
+                if existente is not None:
+                    QMessageBox.warning(
+                        self, "Mesas",
+                        f"Ya existe una mesa con el número "
+                        f"{datos['numero']} ({nombre_ex}).",
+                    )
+                    return
+            except Exception as exc:
+                log.exception("Error validando duplicado")
+                QMessageBox.critical(
+                    self, "Error",
+                    f"No se pudo verificar el número de mesa:\n\n{exc}",
+                )
                 return
-            for k, v in datos.items():
-                setattr(m, k, v)
 
+        cambio_qr = (
+            datos["numero"] != numero_previo
+            or datos["nombre"] != nombre_previo
+        )
+
+        # FIX 3: capturar cualquier IntegrityError/error de commit y mostrar
+        # QMessageBox en vez de dejar que el traceback muera en el log.
+        try:
+            with get_db_session() as s:
+                m = s.get(Mesa, mesa_id)
+                if m is None:
+                    QMessageBox.warning(
+                        self, "Mesas",
+                        "La mesa ya no existe. Refresca la lista.",
+                    )
+                    return
+                for k, v in datos.items():
+                    setattr(m, k, v)
+        except Exception as exc:
+            log.exception("No se pudo actualizar la mesa %s", mesa_id)
+            QMessageBox.critical(
+                self, "Error al guardar la mesa",
+                f"No se pudo actualizar la mesa:\n\n{exc}\n\n"
+                f"El cambio no se guardó.",
+            )
+            self.refrescar()
+            return
+
+        # FIX 4: el QR solo se regenera si el commit anterior fue exitoso.
+        # Antes estaba fuera del try, así que un update fallido podía dejar
+        # un PNG con nombre nuevo apuntando a una mesa que no existe.
         if cambio_qr:
             try:
                 ip = detect_local_ip()
-                url = url_carta(ip, self.settings.puerto, mesa.id)
+                url = url_carta(ip, self.settings.puerto, mesa_id)
                 ruta = generar_qr_mesa(datos["numero"], url, nombre=datos["nombre"])
                 with get_db_session() as s:
-                    m = s.get(Mesa, mesa.id)
-                    if m:
+                    m = s.get(Mesa, mesa_id)
+                    if m is not None:
                         m.qr_path = str(ruta)
                 if datos["numero"] != numero_previo:
                     old_qr = Paths.QR / f"mesa_{numero_previo:03d}.png"
                     old_qr.unlink(missing_ok=True)
             except Exception as exc:
-                log.warning("No se pudo regenerar QR: %s", exc)
+                log.warning("No se pudo regenerar el QR: %s", exc)
+                QMessageBox.warning(
+                    self, "QR",
+                    f"La mesa se guardó, pero no se pudo regenerar el QR:\n\n"
+                    f"{exc}\n\n"
+                    f"Puedes regenerarlo a mano desde 'Ver QR'.",
+                )
 
         self.mensaje.emit(f"Mesa {datos['numero']} actualizada")
         self.refrescar()
@@ -273,20 +346,33 @@ class MesasTab(QWidget):
     def eliminar(self, mesa: Mesa) -> None:
         if mesa.numero == 0:
             QMessageBox.warning(
-                self, "Eliminar", "No puedes eliminar la mesa 'Para llevar'.",
+                self, "Eliminar",
+                "No puedes eliminar la mesa 'Para llevar'.",
             )
             return
-        with get_db_session() as s:
-            activos = (
-                s.query(Pedido)
-                .filter(
-                    Pedido.mesa_id == mesa.id,
-                    Pedido.estado.in_(["pendiente", "preparando", "listo"]),
+
+        try:
+            with get_db_session() as s:
+                activos = (
+                    s.query(Pedido)
+                    .filter(
+                        Pedido.mesa_id == mesa.id,
+                        Pedido.estado.in_(["pendiente", "preparando", "listo"]),
+                    )
+                    .count()
                 )
-                .count()
+            if activos:
+                QMessageBox.warning(
+                    self, "Eliminar",
+                    f"La mesa tiene {activos} pedido(s) activo(s).",
+                )
+                return
+        except Exception as exc:
+            log.exception("Error verificando pedidos activos")
+            QMessageBox.critical(
+                self, "Error",
+                f"No se pudo verificar la mesa:\n\n{exc}",
             )
-        if activos:
-            QMessageBox.warning(self, "Eliminar", "La mesa tiene pedidos activos.")
             return
 
         resp = QMessageBox.question(
@@ -298,15 +384,24 @@ class MesasTab(QWidget):
             return
 
         qr_a_borrar: Path | None = None
-        with get_db_session() as s:
-            m = s.get(Mesa, mesa.id)
-            if m:
-                if m.qr_path:
-                    qr_a_borrar = Path(m.qr_path)
-                s.delete(m)
+        try:
+            with get_db_session() as s:
+                m = s.get(Mesa, mesa.id)
+                if m is not None:
+                    if m.qr_path:
+                        qr_a_borrar = Path(m.qr_path)
+                    s.delete(m)
+        except Exception as exc:
+            log.exception("No se pudo eliminar la mesa %s", mesa.id)
+            QMessageBox.critical(
+                self, "Error al eliminar",
+                f"No se pudo eliminar la mesa:\n\n{exc}",
+            )
+            return
 
         if qr_a_borrar:
             qr_a_borrar.unlink(missing_ok=True)
+
         self.mensaje.emit(f"Mesa {mesa.numero} eliminada")
         self.refrescar()
 
